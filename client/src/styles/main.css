@@ -207,6 +207,36 @@ h4 {
   flex-wrap: wrap;
 }
 
+/* 每月作業：人員清單／統計報表 切換 */
+.view-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--c-border);
+  margin: 4px 0 12px;
+}
+
+.view-tab {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  padding: 8px 14px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--c-muted);
+  cursor: pointer;
+}
+
+.view-tab:hover {
+  color: inherit;
+}
+
+.view-tab.active {
+  color: var(--c-primary, #1f5fbf);
+  border-bottom-color: var(--c-primary, #1f5fbf);
+}
+
 .inline-form {
   display: inline-flex;
   align-items: center;
@@ -617,6 +647,40 @@ h4 {
   color: var(--c-danger);
 }
 
+/* 人工金額調整 */
+.tag-adjusted {
+  background: #ede9fe;
+  color: #5b21b6;
+  border-color: #d8cffc;
+}
+
+.adjust-notice {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: #5b21b6;
+}
+
+.adjust-table {
+  max-width: 760px;
+}
+
+.adjust-table td.changed {
+  color: #5b21b6;
+  font-weight: 600;
+}
+
+.adjust-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 12px;
+  margin: 8px 0;
+}
+
+.adjust-bar .field {
+  margin: 0;
+}
+
 .status-badge {
   padding: 3px 12px;
   border-radius: 999px;
@@ -677,6 +741,31 @@ h4 {
   padding-left: 20px;
   max-height: 160px;
   overflow-y: auto;
+}
+
+/* 多行訊息（保留換行） */
+.alert-pre {
+  white-space: pre-line;
+}
+
+/* 差額：正＝下月補扣（紅）、負＝下月退還（綠）、0（淡灰） */
+.diff-pos {
+  color: #b42318;
+}
+
+.diff-neg {
+  color: var(--c-success);
+}
+
+.diff-zero {
+  color: var(--c-faint);
+}
+
+/* 雙方數值不一致的儲存格 */
+.cell-mismatch {
+  background: var(--c-warning-soft);
+  color: var(--c-warning);
+  font-weight: 600;
 }
 
 .missing-person {

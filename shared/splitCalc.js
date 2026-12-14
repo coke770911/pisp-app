@@ -7,27 +7,38 @@
  *  - Step N：累計薪資 += 第 N+1 個薪資來源金額，重新對照級距，
  *            差額 = Step N 保費 − Step N-1 保費，歸屬該薪資來源（未跨級距則為 0）。
  *  - 投保別為「公健」者只計算健保：同樣逐筆疊加、對照級距，
- *    但勞保三項（個人、學校、職災）與勞退金-學校一律為 0，只計健保個人、健保學校（healthOnly = true）。
+ *    但勞保三項（個人、學校、職災）與勞退金-校付一律為 0，只計健保個人、健保學校（healthOnly = true）。
  *  - 級距對照：取 salary_limit >= 累計薪資 的最小級距；超過最高級距則取最高級距。
- *  - 勞退自提：pension_emp = 四捨五入(對照級距 salary_limit × 自提率%)，自提率為 0~6（常用 0、1、3、6）。
+ *  - 勞退自提：pension_emp = 四捨五入(對照級距 salary_limit × 自提率%)，自提率只允許 0~6。
  *    與其他保費一樣逐步重算、差額歸屬該薪資來源；計入個人負擔合計。公健無勞退，自提一律為 0。
  */
 
-/** 勞退自提率允許值（%） */
-export const PENSION_RATE_MIN = 0;
-export const PENSION_RATE_MAX = 6;
+/** 勞退自提率允許值（%）：只有 0~6 */
+export const PENSION_RATES = Object.freeze([0, 1, 2, 3, 4, 5, 6]);
+
+/** 勞退自提率允許值的顯示文字（錯誤訊息用） */
+export const PENSION_RATES_TEXT = PENSION_RATES.join('、');
+
+/**
+ * 是否為允許的勞退自提率（0~6）。
+ * @param {unknown} n
+ * @returns {n is number}
+ */
+export function isValidPensionRate(n) {
+  return typeof n === 'number' && PENSION_RATES.includes(n);
+}
 
 /** @typedef {'勞健' | '公健'} InsuranceType */
 
 /**
  * @typedef {Object} Bracket
  * @property {number} salary_limit        月投保金額
- * @property {number} labor_emp           勞保費個人
- * @property {number} labor_school        勞保費學校(不含職災)
- * @property {number} labor_occupational  勞保費學校-職災
- * @property {number} pension_school      勞退金-學校
- * @property {number} health_emp          健保費-個人
- * @property {number} health_school       健保費-學校
+ * @property {number} labor_emp           勞保費-自付
+ * @property {number} labor_school        勞保費(不含職災)-校付
+ * @property {number} labor_occupational  勞保費(職災)-校付
+ * @property {number} pension_school      勞退金-校付
+ * @property {number} health_emp          健保費-自付
+ * @property {number} health_school       健保費-校付
  */
 
 /**
@@ -65,7 +76,16 @@ export const PENSION_RATE_MAX = 6;
  * @property {boolean} healthOnly     是否為公健（只計健保，勞保與勞退為 0）
  * @property {boolean} bracketMissing 該年度無級距資料，無法計算
  * @property {SplitStep[]} steps
- * @property {Fees} total             最終階段保費（= 所有 diff 加總）
+ * @property {Fees} total             最終階段保費（= 所有 diff 加總；有調整時為調整後金額）
+ * @property {boolean} adjusted       是否套用了人工金額調整
+ * @property {Fees} original          未調整前的最終保費（無調整時與 total 相同）
+ */
+
+/**
+ * 人工金額調整（例：到職未滿一個月）：指定某保費項目的「調整後最終金額」
+ * @typedef {Object} FeeAdjustment
+ * @property {string} fee_key  SPLIT_FEE_KEYS 之一
+ * @property {number} amount   調整後的最終金額（≥ 0 整數）
  */
 
 /** @type {ReadonlyArray<keyof Bracket & keyof Fees>} */
@@ -85,13 +105,13 @@ export const SPLIT_FEE_KEYS = Object.freeze([...FEE_KEYS, 'pension_emp']);
 /** 保費欄位中文名稱（報表與前端共用） */
 /** @type {Readonly<Record<keyof Fees, string>>} */
 export const FEE_LABELS = Object.freeze({
-  labor_emp: '勞保費個人',
-  labor_school: '勞保費學校(不含職災)',
-  labor_occupational: '勞保費學校-職災',
-  pension_school: '勞退金-學校',
-  health_emp: '健保費-個人',
-  health_school: '健保費-學校',
-  pension_emp: '勞退自提',
+  labor_emp: '勞保費-自付',
+  labor_school: '勞保費(不含職災)-校付',
+  labor_occupational: '勞保費(職災)-校付',
+  pension_school: '勞退金-校付',
+  health_emp: '健保費-自付',
+  health_school: '健保費-校付',
+  pension_emp: '勞退金-自提',
   emp_total: '個人負擔合計',
   school_total: '學校負擔合計',
 });
@@ -182,13 +202,13 @@ export function sortBrackets(brackets) {
 }
 
 /**
- * 勞退自提率正規化：非 0~6 的整數一律視為 0。
+ * 勞退自提率正規化：不是 0~6 的值一律視為 0。
  * @param {number | null | undefined} rate
  * @returns {number}
  */
 export function normalizePensionRate(rate) {
   const n = Number(rate);
-  return Number.isInteger(n) && n >= PENSION_RATE_MIN && n <= PENSION_RATE_MAX ? n : 0;
+  return isValidPensionRate(n) ? n : 0;
 }
 
 /**
@@ -216,10 +236,56 @@ export function baseSourceName(name) {
 }
 
 /**
+ * 是否為可調整的保費項目（SPLIT_FEE_KEYS）。
+ * @param {string} key
+ * @returns {key is Exclude<keyof Fees, 'emp_total' | 'school_total'>}
+ */
+export function isAdjustableFeeKey(key) {
+  return /** @type {ReadonlyArray<string>} */ (SPLIT_FEE_KEYS).includes(key);
+}
+
+/**
+ * 重算個人／學校合計。
+ * @param {Fees} f
+ */
+function recomputeTotals(f) {
+  f.emp_total = f.labor_emp + f.health_emp + f.pension_emp;
+  f.school_total = f.labor_school + f.labor_occupational + f.pension_school + f.health_school;
+}
+
+/**
+ * 套用人工金額調整，調整後差額「一樣累計分擔」：
+ *  對每個被調整的項目，把每一步的累計保費依「調整後最終金額 ÷ 原最終金額」等比例縮放（四捨五入），
+ *  最後一步固定等於調整後金額，再以相鄰步驟相減得到各薪資來源的拆帳金額。
+ *  原最終金額為 0（例：原本不計）時，調整金額全數歸屬 Step 0（每一步累計保費皆為調整金額）。
+ * @param {SplitStep[]} steps 會被就地修改
+ * @param {ReadonlyArray<FeeAdjustment>} adjustments
+ */
+function applyAdjustments(steps, adjustments) {
+  const last = steps.length - 1;
+  if (last < 0) return;
+  for (const adj of adjustments) {
+    if (!isAdjustableFeeKey(adj.fee_key)) continue;
+    const key = adj.fee_key;
+    const target = Math.max(0, Math.round(Number(adj.amount) || 0));
+    const orig = steps[last].fees[key];
+    steps.forEach((s, i) => {
+      if (i === last) s.fees[key] = target;
+      else s.fees[key] = orig === 0 ? target : Math.round((s.fees[key] * target) / orig);
+    });
+  }
+  steps.forEach((s, i) => {
+    recomputeTotals(s.fees);
+    s.diff = i === 0 ? { ...s.fees } : subFees(s.fees, steps[i - 1].fees);
+  });
+}
+
+/**
  * 執行單一人員的逐筆疊加拆帳。
- * @param {{ insurance_type: string, base_salary: number, base_source_name?: string | null, pension_rate?: number, items: ReadonlyArray<SplitInputItem> }} person
+ * @param {{ insurance_type: string, base_salary: number, base_source_name?: string | null, pension_rate?: number, items: ReadonlyArray<SplitInputItem>, adjustments?: ReadonlyArray<FeeAdjustment> | null }} person
  *        base_source_name：基準（Step 0）薪資來源名稱，未提供或空白視為「本薪」
  *        pension_rate：勞退自提率（%，0~6，未提供視為 0）
+ *        adjustments：人工金額調整（調整後最終金額），未提供或空陣列 = 不調整
  * @param {ReadonlyArray<Bracket>} sortedBrackets 已依 salary_limit 遞增排序
  * @returns {SplitResult}
  */
@@ -250,7 +316,15 @@ export function computeSplit(person, sortedBrackets) {
     prevFees = fees;
   });
 
-  return { healthOnly, bracketMissing, steps, total: bracketMissing ? zeroFees() : prevFees };
+  const original = bracketMissing ? zeroFees() : { ...prevFees };
+  const adjustments = (person.adjustments ?? []).filter((a) => isAdjustableFeeKey(a.fee_key));
+  if (bracketMissing || adjustments.length === 0 || steps.length === 0) {
+    return { healthOnly, bracketMissing, steps, total: original, adjusted: false, original };
+  }
+  // 調整會改寫 fees，先複製避免共用參照
+  for (const s of steps) s.fees = { ...s.fees };
+  applyAdjustments(steps, adjustments);
+  return { healthOnly, bracketMissing, steps, total: { ...steps[steps.length - 1].fees }, adjusted: true, original };
 }
 
 /**

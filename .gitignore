@@ -4,4 +4,5 @@ server/public/
 server/data/
 *.sqlite
 *.log
+logs/
 .DS_Store

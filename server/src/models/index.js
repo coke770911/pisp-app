@@ -6,6 +6,8 @@ import { DataTypes } from 'sequelize';
 import { z } from 'zod';
 import { sequelize } from '../config/database.js';
 import { InsuranceBracket } from './InsuranceBracket.js';
+import { LaborBill } from './LaborBill.js';
+import { LaborBillItem } from './LaborBillItem.js';
 import {
   LEGACY_PAYROLL_EMP_INDEX_NAME,
   MonthlyPayroll,
@@ -14,12 +16,23 @@ import {
   normalizeIdNumber,
 } from './MonthlyPayroll.js';
 import { MonthlyPayrollItem } from './MonthlyPayrollItem.js';
+import { NhiBill } from './NhiBill.js';
+import { NhiBillItem } from './NhiBillItem.js';
+import { PayrollAdjustment } from './PayrollAdjustment.js';
+import { PensionBill } from './PensionBill.js';
+import { PensionBillItem } from './PensionBillItem.js';
 import { SystemUser, USER_ROLES, normalizeAccount } from './SystemUser.js';
 import { env } from '../config/env.js';
 import { DEFAULT_BASE_SOURCE_NAME } from '../../../shared/splitCalc.js';
 
 MonthlyPayroll.hasMany(MonthlyPayrollItem, { foreignKey: 'payroll_id', as: 'items', onDelete: 'CASCADE', hooks: true });
 MonthlyPayrollItem.belongsTo(MonthlyPayroll, { foreignKey: 'payroll_id', as: 'payroll', onDelete: 'CASCADE' });
+NhiBill.hasMany(NhiBillItem, { foreignKey: 'bill_id', as: 'items', onDelete: 'CASCADE', hooks: true });
+NhiBillItem.belongsTo(NhiBill, { foreignKey: 'bill_id', as: 'bill', onDelete: 'CASCADE' });
+LaborBill.hasMany(LaborBillItem, { foreignKey: 'bill_id', as: 'items', onDelete: 'CASCADE', hooks: true });
+LaborBillItem.belongsTo(LaborBill, { foreignKey: 'bill_id', as: 'bill', onDelete: 'CASCADE' });
+PensionBill.hasMany(PensionBillItem, { foreignKey: 'bill_id', as: 'items', onDelete: 'CASCADE', hooks: true });
+PensionBillItem.belongsTo(PensionBill, { foreignKey: 'bill_id', as: 'bill', onDelete: 'CASCADE' });
 
 /**
  * 既有資料庫遷移：sync() 不會為已存在的資料表新增欄位，
@@ -243,8 +256,15 @@ export async function initDatabase() {
 export {
   sequelize,
   InsuranceBracket,
+  LaborBill,
+  LaborBillItem,
   MonthlyPayroll,
   MonthlyPayrollItem,
+  NhiBill,
+  NhiBillItem,
+  PayrollAdjustment,
+  PensionBill,
+  PensionBillItem,
   SystemUser,
   PAYROLL_STATUS,
   USER_ROLES,

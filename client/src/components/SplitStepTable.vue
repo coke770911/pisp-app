@@ -11,19 +11,17 @@ import { formatNumber, formatDiff } from '../utils/format.js';
 const props = defineProps({
   /** 拆帳結果（computeSplit 的回傳值） */
   result: { type: /** @type {import('vue').PropType<SplitResult>} */ (Object), required: true },
-  /** 勞退自提率（%）；提供時於「勞退自提」表頭加註，null = 不加註 */
-  pensionRate: { type: /** @type {import('vue').PropType<number | null>} */ (Number), default: null },
 });
 
 /**
- * 表頭文字（勞退自提加註目前自提率；公健不計）。
+ * 表頭文字（勞退金-自提直接顯示金額＝投保級距 × 自提率，不顯示 %；公健加註不計）。
  * @param {keyof Fees} k
  * @returns {string}
  */
 function headLabel(k) {
   const label = FEE_LABELS[k];
-  if (k !== 'pension_emp' || props.pensionRate === null) return label;
-  return props.result.healthOnly ? `${label}（公健不計）` : `${label}（${props.pensionRate}%）`;
+  if (k === 'pension_emp' && props.result.healthOnly) return `${label}（公健不計）`;
+  return label;
 }
 
 /**
@@ -65,6 +63,7 @@ function diffClass(n, step) {
 </script>
 
 <template>
+  <p v-if="result.adjusted" class="adjust-notice">已套用金額調整（調整後差額依各薪資來源累計比例分擔）</p>
   <div class="table-wrap">
     <table class="table table-compact step-table">
       <thead>

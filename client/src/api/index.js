@@ -20,6 +20,17 @@ import {
   PayrollMonthDeleteResultSchema,
   OkResultSchema,
   CopyResultSchema,
+  NhiBillSummarySchema,
+  NhiBillSummaryListSchema,
+  NhiCompareResultSchema,
+  LaborBillSummarySchema,
+  LaborBillSummaryOrNullSchema,
+  LaborCompareResultSchema,
+  LaborApplyResultSchema,
+  PensionBillSummaryListSchema,
+  PensionImportResultSchema,
+  PensionCompareResultSchema,
+  PensionApplyResultSchema,
 } from './schemas.js';
 import { pad2 } from '../utils/format.js';
 
@@ -39,6 +50,16 @@ const OkSchema = OkResultSchema;
 /** @typedef {import('./schemas.js').BracketImportResult} BracketImportResult */
 /** @typedef {import('./schemas.js').StatusResult} StatusResult */
 /** @typedef {import('./schemas.js').InsuranceType} InsuranceType */
+/** @typedef {import('./schemas.js').NhiBillSummary} NhiBillSummary */
+/** @typedef {import('./schemas.js').NhiCompareResult} NhiCompareResult */
+/** @typedef {import('./schemas.js').LaborBillSummary} LaborBillSummary */
+/** @typedef {import('./schemas.js').LaborCompareResult} LaborCompareResult */
+/** @typedef {import('./schemas.js').LaborApplyResult} LaborApplyResult */
+/** @typedef {import('./schemas.js').PensionBillKind} PensionBillKind */
+/** @typedef {import('./schemas.js').PensionBillSummary} PensionBillSummary */
+/** @typedef {import('./schemas.js').PensionImportResult} PensionImportResult */
+/** @typedef {import('./schemas.js').PensionCompareResult} PensionCompareResult */
+/** @typedef {import('./schemas.js').PensionApplyResult} PensionApplyResult */
 
 /**
  * PUT /api/payrolls/:id 的 body。
@@ -57,6 +78,13 @@ const OkSchema = OkResultSchema;
 /**
  * POST /api/payrolls 的人員資料（年月另傳）：PUT 欄位 + 身分證號（識別鍵，trim + 大寫）。
  * @typedef {PayrollUpdateBody & { id_number: string }} PayrollCreateBody
+ */
+
+/**
+ * PUT /api/payrolls/:id/adjustments 的 body：以 items 整組取代此人的調整（空陣列 = 清除）。
+ * @typedef {Object} PayrollAdjustmentsBody
+ * @property {string} reason 調整原因（items 非空時必填，1~200 字）
+ * @property {{ fee_key: string, amount: number }[]} items amount = 調整後最終金額（≥ 0 整數）
  */
 
 /* ---------- 認證 ---------- */
@@ -273,6 +301,16 @@ export function updatePayroll(id, body) {
 }
 
 /**
+ * 儲存（整組取代）人員的金額調整；已確認月份回 409。
+ * @param {number} id
+ * @param {PayrollAdjustmentsBody} body
+ * @returns {Promise<Payroll>}
+ */
+export function updatePayrollAdjustments(id, body) {
+  return requestJson(`/api/payrolls/${id}/adjustments`, PayrollSchema, { method: 'PUT', json: body });
+}
+
+/**
  * 新增單一人員（同月身分證號或職員編號重複回 409）。
  * @param {number} year
  * @param {number} month
@@ -342,7 +380,7 @@ export function deletePayrollMonth(year, month) {
 }
 
 /**
- * 下載指定月份的 9 欄明細（含勞退自提）。
+ * 下載指定月份的 9 欄明細（含勞退自提率）。
  * @param {number} year
  * @param {number} month
  * @returns {Promise<string>} 檔名
@@ -359,4 +397,238 @@ export function downloadPayrollExport(year, month) {
  */
 export function downloadSplitReport(year, month) {
   return downloadFile(`/api/reports/split?year=${year}&month=${month}`, `拆帳報表_${year}年${pad2(month)}月.xlsx`);
+}
+
+/* ---------- 健保帳單對照 ---------- */
+
+/**
+ * 年月 query 字串。
+ * @param {number} year
+ * @param {number} month
+ * @returns {string}
+ */
+function periodQuery(year, month) {
+  return `year=${encodeURIComponent(String(year))}&month=${encodeURIComponent(String(month))}`;
+}
+
+/**
+ * 該月已匯入的健保帳單摘要。
+ * @param {number} year
+ * @param {number} month
+ * @returns {Promise<NhiBillSummary[]>}
+ */
+export function fetchNhiBills(year, month) {
+  return requestJson(`/api/nhi-bills?${periodQuery(year, month)}`, NhiBillSummaryListSchema);
+}
+
+/**
+ * 匯入健保局「保費計算明細表」CSV（同年月同投保別整批覆蓋；檢核失敗回 400）。
+ * @param {number} year
+ * @param {number} month
+ * @param {InsuranceType} insuranceType
+ * @param {File} file
+ * @returns {Promise<NhiBillSummary>}
+ */
+export function importNhiBill(year, month, insuranceType, file) {
+  const fd = new FormData();
+  fd.append('year', String(year));
+  fd.append('month', String(month));
+  fd.append('insurance_type', insuranceType);
+  fd.append('file', file);
+  return requestJson('/api/nhi-bills/import', NhiBillSummarySchema, { method: 'POST', formData: fd });
+}
+
+/**
+ * 刪除該月某投保別的帳單（無資料回 404）。
+ * @param {number} year
+ * @param {number} month
+ * @param {InsuranceType} insuranceType
+ * @returns {Promise<void>}
+ */
+export async function deleteNhiBill(year, month, insuranceType) {
+  await requestJson(
+    `/api/nhi-bills?${periodQuery(year, month)}&insurance_type=${encodeURIComponent(insuranceType)}`,
+    OkResultSchema,
+    { method: 'DELETE' },
+  );
+}
+
+/**
+ * 帳單與系統計算逐人對照。
+ * @param {number} year
+ * @param {number} month
+ * @returns {Promise<NhiCompareResult>}
+ */
+export function fetchNhiCompare(year, month) {
+  return requestJson(`/api/nhi-bills/compare?${periodQuery(year, month)}`, NhiCompareResultSchema);
+}
+
+/**
+ * 下載健保帳單對照表 xlsx（無帳單回 404）。
+ * @param {number} year
+ * @param {number} month
+ * @returns {Promise<string>} 檔名
+ */
+export function downloadNhiCompareExport(year, month) {
+  return downloadFile(
+    `/api/nhi-bills/compare/export?${periodQuery(year, month)}`,
+    `健保帳單對照_${year}年${pad2(month)}月.xlsx`,
+  );
+}
+
+/* ---------- 勞保帳單對照 ---------- */
+
+/**
+ * 該月已匯入的勞保帳單摘要（沒有時為 null）。
+ * @param {number} year
+ * @param {number} month
+ * @returns {Promise<LaborBillSummary | null>}
+ */
+export function fetchLaborBill(year, month) {
+  return requestJson(`/api/labor-bills?${periodQuery(year, month)}`, LaborBillSummaryOrNullSchema);
+}
+
+/**
+ * 匯入勞保局「投保單位被保險人名冊」.xlsx（同年月整批覆蓋；檢核失敗回 400）。
+ * @param {number} year
+ * @param {number} month
+ * @param {File} file
+ * @returns {Promise<LaborBillSummary>}
+ */
+export function importLaborBill(year, month, file) {
+  const fd = new FormData();
+  fd.append('year', String(year));
+  fd.append('month', String(month));
+  fd.append('file', file);
+  return requestJson('/api/labor-bills/import', LaborBillSummarySchema, { method: 'POST', formData: fd });
+}
+
+/**
+ * 刪除該月勞保帳單（無資料回 404）。
+ * @param {number} year
+ * @param {number} month
+ * @returns {Promise<void>}
+ */
+export async function deleteLaborBill(year, month) {
+  await requestJson(`/api/labor-bills?${periodQuery(year, month)}`, OkResultSchema, { method: 'DELETE' });
+}
+
+/**
+ * 勞保帳單與系統計算逐人對照。
+ * @param {number} year
+ * @param {number} month
+ * @returns {Promise<LaborCompareResult>}
+ */
+export function fetchLaborCompare(year, month) {
+  return requestJson(`/api/labor-bills/compare?${periodQuery(year, month)}`, LaborCompareResultSchema);
+}
+
+/**
+ * 下載勞保帳單對照表 xlsx（無帳單回 404）。
+ * @param {number} year
+ * @param {number} month
+ * @returns {Promise<string>} 檔名
+ */
+export function downloadLaborCompareExport(year, month) {
+  return downloadFile(
+    `/api/labor-bills/compare/export?${periodQuery(year, month)}`,
+    `勞保帳單對照_${year}年${pad2(month)}月.xlsx`,
+  );
+}
+
+/**
+ * 依帳單金額寫入勞保三項的金額調整。
+ * 未指定 idNumbers 時套用全部「金額不同」者；指定時只處理其中 diff／match 的人。
+ * 該月已確認回 409；沒有勞保帳單回 404。
+ * @param {number} year
+ * @param {number} month
+ * @param {string[]} [idNumbers]
+ * @returns {Promise<LaborApplyResult>}
+ */
+export function applyLaborAdjustments(year, month, idNumbers) {
+  /** @type {{ year: number, month: number, id_numbers?: string[] }} */
+  const body = { year, month };
+  if (idNumbers !== undefined) body.id_numbers = idNumbers;
+  return requestJson('/api/labor-bills/apply-adjustments', LaborApplyResultSchema, { method: 'POST', json: body });
+}
+
+/* ---------- 勞退帳單對照 ---------- */
+
+/**
+ * 該月已匯入的勞退帳單摘要（0~2 筆：雇主提繳／個人自願提繳）。
+ * @param {number} year
+ * @param {number} month
+ * @returns {Promise<PensionBillSummary[]>}
+ */
+export function fetchPensionBills(year, month) {
+  return requestJson(`/api/pension-bills?${periodQuery(year, month)}`, PensionBillSummaryListSchema);
+}
+
+/**
+ * 匯入勞保局勞退金計算名冊檔 .txt（依內容自動判斷種類；同年月同種類整批覆蓋；檢核失敗回 400）。
+ * @param {number} year
+ * @param {number} month
+ * @param {File} file
+ * @returns {Promise<PensionImportResult>}
+ */
+export function importPensionBill(year, month, file) {
+  const fd = new FormData();
+  fd.append('year', String(year));
+  fd.append('month', String(month));
+  fd.append('file', file);
+  return requestJson('/api/pension-bills/import', PensionImportResultSchema, { method: 'POST', formData: fd });
+}
+
+/**
+ * 刪除該月指定種類的勞退帳單（無資料回 404）。
+ * @param {number} year
+ * @param {number} month
+ * @param {PensionBillKind} kind
+ * @returns {Promise<void>}
+ */
+export async function deletePensionBill(year, month, kind) {
+  await requestJson(
+    `/api/pension-bills?${periodQuery(year, month)}&kind=${encodeURIComponent(kind)}`,
+    OkResultSchema,
+    { method: 'DELETE' },
+  );
+}
+
+/**
+ * 勞退帳單與系統計算逐人對照。
+ * @param {number} year
+ * @param {number} month
+ * @returns {Promise<PensionCompareResult>}
+ */
+export function fetchPensionCompare(year, month) {
+  return requestJson(`/api/pension-bills/compare?${periodQuery(year, month)}`, PensionCompareResultSchema);
+}
+
+/**
+ * 下載勞退帳單對照表 xlsx（無帳單回 404）。
+ * @param {number} year
+ * @param {number} month
+ * @returns {Promise<string>} 檔名
+ */
+export function downloadPensionCompareExport(year, month) {
+  return downloadFile(
+    `/api/pension-bills/compare/export?${periodQuery(year, month)}`,
+    `勞退帳單對照_${year}年${pad2(month)}月.xlsx`,
+  );
+}
+
+/**
+ * 依帳單寫入勞退金-校付／勞退金-自提的金額調整，並把勞退自提率改為帳單比率。
+ * 未指定 idNumbers 時套用全部「金額不同」者；指定時只處理其中 diff／match／system_only 的人。
+ * 該月已確認回 409；沒有任何勞退帳單回 404。
+ * @param {number} year
+ * @param {number} month
+ * @param {string[]} [idNumbers]
+ * @returns {Promise<PensionApplyResult>}
+ */
+export function applyPensionAdjustments(year, month, idNumbers) {
+  /** @type {{ year: number, month: number, id_numbers?: string[] }} */
+  const body = { year, month };
+  if (idNumbers !== undefined) body.id_numbers = idNumbers;
+  return requestJson('/api/pension-bills/apply-adjustments', PensionApplyResultSchema, { method: 'POST', json: body });
 }

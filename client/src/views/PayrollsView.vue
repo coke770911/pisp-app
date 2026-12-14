@@ -1,9 +1,14 @@
 <script setup>
 // @ts-check
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router';
-import { computeSplit, sortBrackets, currentRocYear, normalizePensionRate } from '@shared/splitCalc.js';
+import { computeSplit, sortBrackets, currentRocYear, normalizePensionRate, FEE_LABELS } from '@shared/splitCalc.js';
+import { buildMonthStats } from '@shared/splitStats.js';
 import PersonEditor from '../components/PersonEditor.vue';
+import MonthStatsPanel from '../components/MonthStatsPanel.vue';
+import NhiBillPanel from '../components/NhiBillPanel.vue';
+import LaborBillPanel from '../components/LaborBillPanel.vue';
+import PensionBillPanel from '../components/PensionBillPanel.vue';
 import {
   fetchPayrolls,
   fetchBrackets,
@@ -41,7 +46,7 @@ import { authState } from '../stores/auth.js';
  */
 
 /** @typedef {'all' | '勞健' | '公健'} TypeFilter */
-/** @typedef {'all' | 'changed' | 'new' | 'employeeNo' | 'base' | 'items' | 'pension'} ChangeFilter */
+/** @typedef {'all' | 'changed' | 'new' | 'employeeNo' | 'base' | 'items' | 'pension' | 'adjusted'} ChangeFilter */
 
 /** 編輯面板目標：既有人員 id 或新增 */
 /** @typedef {{ mode: 'edit', id: number } | { mode: 'new' }} EditorTarget */
@@ -127,6 +132,11 @@ const busy = computed(
 );
 const isConfirmed = computed(() => status.value === 'confirmed');
 
+/* ---------- 檢視切換 ---------- */
+/** @typedef {'list' | 'stats' | 'nhi' | 'labor' | 'pension'} ViewMode */
+/** @type {import('vue').Ref<ViewMode>} 人員清單／統計報表／健保帳單對照／勞保帳單對照 */
+const viewMode = ref('list');
+
 /* ---------- 篩選 ---------- */
 const search = ref('');
 /** @type {import('vue').Ref<TypeFilter>} */
@@ -149,6 +159,24 @@ const prevIndex = computed(() => indexByPersonKey(prevPayrolls.value));
 
 /** 是否有上月資料可比對 */
 const hasPrev = computed(() => prevPayrolls.value.length > 0);
+
+// 無上月資料時，與上月比對類的篩選無意義 → 退回「全部人員」（「已調整」保留）
+watch(hasPrev, (v) => {
+  if (!v && changeFilter.value !== 'all' && changeFilter.value !== 'adjusted') changeFilter.value = 'all';
+});
+
+/**
+ * 「已調整」標籤的提示文字：各項目 原值→調整後，以及調整原因。
+ * @param {Payroll} p
+ * @returns {string}
+ */
+function adjustmentTitle(p) {
+  const labels = /** @type {Readonly<Record<string, string>>} */ (FEE_LABELS);
+  const lines = p.adjustments.map((a) => `${labels[a.fee_key] ?? a.fee_key} ${formatNumber(a.original)}→${formatNumber(a.amount)}`);
+  const reason = p.adjustments.find((a) => a.reason !== '')?.reason ?? '';
+  if (reason !== '') lines.push(`原因：${reason}`);
+  return lines.join('\n');
+}
 
 /** @type {import('vue').ComputedRef<PersonRow[]>} */
 const rows = computed(() =>
@@ -179,6 +207,7 @@ const filteredRows = computed(() => {
     if (changeFilter.value === 'base' && !r.change.baseChanged) return false;
     if (changeFilter.value === 'items' && !r.change.itemsChanged) return false;
     if (changeFilter.value === 'pension' && !r.change.pensionChanged) return false;
+    if (changeFilter.value === 'adjusted' && r.p.adjustments.length === 0) return false;
     // 搜尋職員編號、姓名、身分證號（皆不分大小寫）
     if (
       q !== '' &&
@@ -209,6 +238,14 @@ const summary = computed(() => {
   }
   return { labor, pub, emp, school, pension, changed };
 });
+
+/** 統計報表（整月全部人員，不受篩選影響） */
+const monthStats = computed(() =>
+  buildMonthStats(rows.value.map((r) => ({ insurance_type: r.p.insurance_type, split: r.split }))),
+);
+
+/** 統計時該年度是否無級距 */
+const statsBracketMissing = computed(() => rows.value.some((r) => r.split.bracketMissing));
 
 /** 上月有、本月無 */
 const missingPeople = computed(() => (status.value === 'none' ? [] : missingInCurrent(prevPayrolls.value, payrolls.value)));
@@ -809,7 +846,7 @@ onBeforeUnmount(() => {
         <div class="start-option">
           <div class="start-num">B</div>
           <h4>下載上個月基本資料檢查</h4>
-          <p class="muted">下載 {{ prevLabel }} 的 9 欄明細 xlsx（含勞退自提），在 Excel 修改後以「上傳明細 xlsx」匯入本月。</p>
+          <p class="muted">下載 {{ prevLabel }} 的 9 欄明細 xlsx（含勞退自提率），在 Excel 修改後以「上傳明細 xlsx」匯入本月。</p>
           <button type="button" class="btn" :disabled="downloadingPrev" @click="onDownloadPrev">
             {{ downloadingPrev ? '下載中…' : '下載上個月基本資料' }}
           </button>
@@ -817,7 +854,7 @@ onBeforeUnmount(() => {
         <div class="start-option">
           <div class="start-num">C</div>
           <h4>上傳明細 xlsx</h4>
-          <p class="muted">9 欄格式（含勞退自提，可留空＝0%）：月份資料、職員編號、姓名、身分證號、生日、投保別、薪資來源、薪資、勞退自提。</p>
+          <p class="muted">9 欄格式（含勞退自提率，可留空＝0%）：月份資料、職員編號、姓名、身分證號、生日、投保別、薪資來源、薪資、勞退自提率。</p>
           <button type="button" class="btn" :disabled="busy" @click="pickImportFile">
             {{ importing ? '匯入中…' : '上傳明細 xlsx' }}
           </button>
@@ -845,7 +882,7 @@ onBeforeUnmount(() => {
           <div class="summary-num">{{ formatNumber(summary.school) }}</div>
         </div>
         <div class="summary-card">
-          <div class="summary-label">勞退自提合計</div>
+          <div class="summary-label">勞退金-自提合計</div>
           <div class="summary-num">{{ formatNumber(summary.pension) }}</div>
         </div>
         <div class="summary-card">
@@ -866,6 +903,81 @@ onBeforeUnmount(() => {
         </span>
       </div>
 
+      <!-- 檢視切換 -->
+      <div class="view-tabs" role="tablist" aria-label="檢視切換">
+        <button
+          type="button"
+          role="tab"
+          class="view-tab"
+          :class="{ active: viewMode === 'list' }"
+          :aria-selected="viewMode === 'list'"
+          @click="viewMode = 'list'"
+        >
+          人員清單
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="view-tab"
+          :class="{ active: viewMode === 'stats' }"
+          :aria-selected="viewMode === 'stats'"
+          @click="viewMode = 'stats'"
+        >
+          統計報表
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="view-tab"
+          :class="{ active: viewMode === 'nhi' }"
+          :aria-selected="viewMode === 'nhi'"
+          @click="viewMode = 'nhi'"
+        >
+          健保帳單對照
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="view-tab"
+          :class="{ active: viewMode === 'labor' }"
+          :aria-selected="viewMode === 'labor'"
+          @click="viewMode = 'labor'"
+        >
+          勞保帳單對照
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="view-tab"
+          :class="{ active: viewMode === 'pension' }"
+          :aria-selected="viewMode === 'pension'"
+          @click="viewMode = 'pension'"
+        >
+          勞退帳單對照
+        </button>
+      </div>
+
+      <MonthStatsPanel v-if="viewMode === 'stats'" :stats="monthStats" :bracket-missing="statsBracketMissing" />
+
+      <NhiBillPanel v-else-if="viewMode === 'nhi'" :year="year" :month="month" />
+
+      <LaborBillPanel
+        v-else-if="viewMode === 'labor'"
+        :year="year"
+        :month="month"
+        :confirmed="isConfirmed"
+        @applied="reloadCurrent"
+      />
+
+      <PensionBillPanel
+        v-else-if="viewMode === 'pension'"
+        :year="year"
+        :month="month"
+        :confirmed="isConfirmed"
+        @applied="reloadCurrent"
+      />
+
+      <template v-else>
       <!-- 篩選 -->
       <div class="filter-bar">
         <input v-model="search" class="input input-search" placeholder="搜尋職員編號、姓名或身分證號" aria-label="搜尋" />
@@ -874,14 +986,16 @@ onBeforeUnmount(() => {
           <option value="勞健">勞健</option>
           <option value="公健">公健</option>
         </select>
-        <select v-model="changeFilter" class="input input-select" aria-label="變動篩選" :disabled="!hasPrev">
+        <select v-model="changeFilter" class="input input-select" aria-label="變動篩選">
           <option value="all">全部人員</option>
-          <option value="changed">只看有變動</option>
-          <option value="new">新進</option>
-          <option value="employeeNo">職員編號變動</option>
-          <option value="base">基準變動</option>
-          <option value="items">加項變動</option>
-          <option value="pension">自提率變動</option>
+          <!-- 與上月比對類的篩選需有上月資料；「已調整」不受限 -->
+          <option value="changed" :disabled="!hasPrev">只看有變動</option>
+          <option value="new" :disabled="!hasPrev">新進</option>
+          <option value="employeeNo" :disabled="!hasPrev">職員編號變動</option>
+          <option value="base" :disabled="!hasPrev">基準變動</option>
+          <option value="items" :disabled="!hasPrev">加項變動</option>
+          <option value="pension" :disabled="!hasPrev">勞退自提率變動</option>
+          <option value="adjusted">已調整</option>
         </select>
         <span class="muted">顯示 {{ filteredRows.length }}／{{ rows.length }} 人</span>
       </div>
@@ -896,7 +1010,7 @@ onBeforeUnmount(() => {
                 <th>姓名</th>
                 <th>身分證號</th>
                 <th>投保別</th>
-                <th class="num">自提率</th>
+                <th class="num">勞退自提率</th>
                 <th>與上月比對</th>
                 <th class="num">基準薪資</th>
                 <th class="num">加項數</th>
@@ -938,7 +1052,10 @@ onBeforeUnmount(() => {
                   <span v-if="r.change.baseChanged" class="tag tag-change">基準變動</span>
                   <span v-if="r.change.itemsChanged" class="tag tag-change">加項變動</span>
                   <span v-if="r.change.typeChanged" class="tag tag-change">投保別變動</span>
-                  <span v-if="r.change.pensionChanged" class="tag tag-change">自提率變動</span>
+                  <span v-if="r.change.pensionChanged" class="tag tag-change">勞退自提率變動</span>
+                  <span v-if="r.p.adjustments.length > 0" class="tag tag-adjusted" :title="adjustmentTitle(r.p)">
+                    已調整
+                  </span>
                 </td>
                 <td class="num" :title="`基準來源：${r.p.base_source_name}`">{{ formatNumber(r.p.base_salary) }}</td>
                 <td class="num">{{ r.p.items.length }}</td>
@@ -972,6 +1089,7 @@ onBeforeUnmount(() => {
           </table>
         </div>
       </div>
+      </template>
     </template>
 
     <div v-if="loading" class="muted loading-line">載入中…</div>

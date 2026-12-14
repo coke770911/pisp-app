@@ -6,12 +6,27 @@
 import { Router } from 'express';
 import { Op, UniqueConstraintError } from 'sequelize';
 import { z } from 'zod';
-import { MonthlyPayroll, MonthlyPayrollItem, PAYROLL_STATUS, normalizeIdNumber, sequelize } from '../models/index.js';
+import { MonthlyPayroll, MonthlyPayrollItem, PAYROLL_STATUS, PayrollAdjustment, normalizeIdNumber, sequelize } from '../models/index.js';
+import { currentUser } from '../middleware/auth.js';
+import { loadBrackets } from './brackets.js';
 import { uploadXlsx } from '../middleware/upload.js';
 import { buildPayrollWorkbook, parsePayrollWorkbook } from '../services/excel.js';
-import { deleteMonth, getMonthStatus, loadMonthPayrolls, loadPayrollById } from '../services/payrollService.js';
+import {
+  deleteMonth,
+  deleteMonthAdjustments,
+  deletePersonAdjustments,
+  getMonthStatus,
+  loadMonthPayrolls,
+  loadPayrollById,
+} from '../services/payrollService.js';
 import { HttpError, pad2, parseInput, sendXlsx, yearMonthSchema } from '../utils/http.js';
-import { PENSION_RATE_MAX, PENSION_RATE_MIN } from '../../../shared/splitCalc.js';
+import {
+  PENSION_RATES_TEXT,
+  computeSplit,
+  isAdjustableFeeKey,
+  isValidPensionRate,
+  sortBrackets,
+} from '../../../shared/splitCalc.js';
 
 const CONFIRMED_MESSAGE = '該月份已確認，無法修改；如需修改請先重新開啟';
 const BUSY_MESSAGE = '資料正在由其他操作處理中，請稍後重試';
@@ -24,8 +39,8 @@ const yearMonthBodySchema = z.object({
 });
 const idParamSchema = z.object({ id: z.coerce.number().int().positive() });
 const intAmount = z.number().int().min(-2_000_000_000).max(2_000_000_000);
-/** 勞退自提率（%）：0~6 整數 */
-const pensionRateSchema = z.number().int().min(PENSION_RATE_MIN).max(PENSION_RATE_MAX);
+/** 勞退自提率（%）：只允許 0~6 */
+const pensionRateSchema = z.number().int().refine((n) => isValidPensionRate(n), { message: `勞退自提只能為 ${PENSION_RATES_TEXT}` });
 /** 職員編號：必填、≤ 20（可修改，同月不得與他人重複） */
 const employeeNoSchema = z.string().trim().min(1).max(20);
 /** 身分證號：必填、trim + 大寫、≤ 20（人員識別鍵） */
@@ -67,6 +82,22 @@ const copySchema = z.object({
   toMonth: z.number().int().min(1).max(12),
   overwrite: z.boolean().optional(),
 });
+
+/** PUT /:id/adjustments：以 items 整組取代此人的調整；items 非空時 reason 必填 */
+const adjustmentsSchema = z
+  .object({
+    reason: z.string().trim().max(200).default(''),
+    items: z
+      .array(
+        z.object({
+          fee_key: z.string().refine((k) => isAdjustableFeeKey(k), { message: '不可調整的保費項目' }),
+          amount: z.number().int().min(0).max(2_000_000_000),
+        }),
+      )
+      .max(20),
+  })
+  .refine((b) => new Set(b.items.map((it) => it.fee_key)).size === b.items.length, { message: '保費項目不可重複' })
+  .refine((b) => b.items.length === 0 || b.reason.length > 0, { message: '請填寫調整原因' });
 
 /**
  * @typedef {Object} PersonInput
@@ -257,6 +288,7 @@ payrollsRouter.delete('/', async (req, res) => {
     if (total === 0) throw new HttpError(404, `${year} 年 ${pad2(month)} 月沒有資料`);
     if ((await getMonthStatus(year, month, t)) === 'confirmed') throw new HttpError(409, CONFIRMED_MESSAGE);
     await deleteMonth(year, month, t);
+    await deleteMonthAdjustments(year, month, t);
     return total;
   });
   res.json({ year, month, deleted });
@@ -266,7 +298,7 @@ payrollsRouter.post('/', async (req, res) => {
   const data = parseInput(
     createSchema,
     req.body,
-    '輸入資料格式錯誤：職員編號與身分證號必填（20 字內）、基準薪資來源必填（50 字內）、基準薪資與金額必須為整數、勞退自提須為 0~6 的整數',
+    `輸入資料格式錯誤：職員編號與身分證號必填（20 字內）、基準薪資來源必填（50 字內）、基準薪資與金額必須為整數、勞退自提率只能為 ${PENSION_RATES_TEXT}`,
   );
   const created = await sequelize
     .transaction(async (t) => {
@@ -323,13 +355,16 @@ payrollsRouter.delete('/:id', async (req, res) => {
   await sequelize.transaction(async (t) => {
     const row = await MonthlyPayroll.findByPk(id, { transaction: t });
     if (!row) throw new HttpError(404, '找不到此人員資料');
-    if ((await getMonthStatus(row.get({ plain: true }).roc_year, row.get({ plain: true }).month, t)) === 'confirmed') {
+    const current = row.get({ plain: true });
+    if ((await getMonthStatus(current.roc_year, current.month, t)) === 'confirmed') {
       throw new HttpError(409, CONFIRMED_MESSAGE);
     }
     await MonthlyPayrollItem.destroy({ where: { payroll_id: id }, transaction: t });
     // 條件刪除：僅限 draft
     const deleted = await MonthlyPayroll.destroy({ where: { id, status: PAYROLL_STATUS.DRAFT }, transaction: t });
     if (deleted === 0) throw new HttpError(409, CONFIRMED_MESSAGE);
+    // 一併刪除此人該月的人工金額調整
+    await deletePersonAdjustments(current.roc_year, current.month, current.id_number, t);
   });
   res.json({ ok: true });
 });
@@ -340,7 +375,7 @@ payrollsRouter.put('/:id', async (req, res) => {
   const data = parseInput(
     updateSchema,
     req.body,
-    '輸入資料格式錯誤：職員編號必填（20 字內），基準薪資與金額必須為整數，薪資來源（含基準薪資來源）為必填（50 字內），勞退自提須為 0~6 的整數',
+    `輸入資料格式錯誤：職員編號必填（20 字內），基準薪資與金額必須為整數，薪資來源（含基準薪資來源）為必填（50 字內），勞退自提率只能為 ${PENSION_RATES_TEXT}`,
   );
 
   const updated = await sequelize.transaction(async (t) => {
@@ -383,5 +418,55 @@ payrollsRouter.put('/:id', async (req, res) => {
     }
     return loadPayrollById(id, t);
   }).catch(rethrowUnique(BUSY_MESSAGE));
+  res.json(updated);
+});
+
+/**
+ * 人工金額調整：以 items 整組取代此人該月的調整（items 為空＝清除）。
+ * original 由後端以「未調整」的 computeSplit 計算（無級距資料時為 0）。
+ */
+payrollsRouter.put('/:id/adjustments', async (req, res) => {
+  const { id } = parseInput(idParamSchema, req.params, '無效的人員編號');
+  const body = parseInput(
+    adjustmentsSchema,
+    req.body,
+    '輸入資料格式錯誤：保費項目須為可調整項目且不可重複、調整後金額須為 0 以上整數、調整原因必填（200 字內）',
+  );
+  const adjustedBy = currentUser(res).account;
+
+  const updated = await sequelize
+    .transaction(async (t) => {
+      const person = await loadPayrollById(id, t);
+      if (!person) throw new HttpError(404, '找不到此人員資料');
+      if ((await getMonthStatus(person.roc_year, person.month, t)) === 'confirmed') {
+        throw new HttpError(409, CONFIRMED_MESSAGE);
+      }
+      const sorted = sortBrackets(await loadBrackets(person.roc_year, t));
+      // 未調整的系統計算值（不帶 adjustments）
+      const original = computeSplit({ ...person, adjustments: [] }, sorted).original;
+
+      await PayrollAdjustment.destroy({
+        where: { roc_year: person.roc_year, month: person.month, id_number: person.id_number },
+        transaction: t,
+      });
+      if (body.items.length > 0) {
+        await PayrollAdjustment.bulkCreate(
+          body.items.map((it) => ({
+            roc_year: person.roc_year,
+            month: person.month,
+            id_number: person.id_number,
+            fee_key: it.fee_key,
+            amount: it.amount,
+            original: isAdjustableFeeKey(it.fee_key) ? original[it.fee_key] : 0,
+            reason: body.reason,
+            adjusted_by: adjustedBy,
+          })),
+          { transaction: t },
+        );
+      }
+      return loadPayrollById(id, t);
+    })
+    // 併發寫入撞唯一索引 → 409
+    .catch(rethrowUnique(BUSY_MESSAGE));
   res.json(updated);
 });

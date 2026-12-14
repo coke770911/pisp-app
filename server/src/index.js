@@ -13,7 +13,10 @@ import { initDatabase } from './models/index.js';
 import { requireAdmin, requireAuth } from './middleware/auth.js';
 import { authRouter } from './routes/auth.js';
 import { bracketsRouter } from './routes/brackets.js';
+import { laborBillsRouter } from './routes/laborBills.js';
+import { nhiBillsRouter } from './routes/nhiBills.js';
 import { payrollsRouter } from './routes/payrolls.js';
+import { pensionBillsRouter } from './routes/pensionBills.js';
 import { reportsRouter } from './routes/reports.js';
 import { usersRouter } from './routes/users.js';
 import { HttpError } from './utils/http.js';
@@ -44,6 +47,9 @@ app.use('/api/users', requireAuth, requireAdmin, usersRouter);
 app.use('/api/brackets', requireAuth, bracketsRouter);
 app.use('/api/payrolls', requireAuth, payrollsRouter);
 app.use('/api/reports', requireAuth, reportsRouter);
+app.use('/api/nhi-bills', requireAuth, nhiBillsRouter);
+app.use('/api/labor-bills', requireAuth, laborBillsRouter);
+app.use('/api/pension-bills', requireAuth, pensionBillsRouter);
 // 未知 /api 路徑：未登入一律 401，已登入回 404
 app.use('/api', requireAuth, (_req, res) => {
   res.status(404).json({ message: '找不到此 API' });

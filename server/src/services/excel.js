@@ -5,7 +5,13 @@
 import ExcelJS from 'exceljs';
 import { z } from 'zod';
 import { HttpError, pad2 } from '../utils/http.js';
-import { PENSION_RATE_MAX, PENSION_RATE_MIN, baseSourceName, mergePensionRates } from '../../../shared/splitCalc.js';
+import {
+  FEE_LABELS,
+  PENSION_RATES_TEXT,
+  baseSourceName,
+  isValidPensionRate,
+  mergePensionRates,
+} from '../../../shared/splitCalc.js';
 
 /** 錯誤訊息最多列出幾項 */
 const MAX_ERRORS_SHOWN = 5;
@@ -70,7 +76,7 @@ export function cellInt(value) {
  * @param {Buffer} buffer
  * @returns {Promise<ExcelJS.Workbook>}
  */
-async function loadWorkbook(buffer) {
+export async function loadWorkbook(buffer) {
   const wb = new ExcelJS.Workbook();
   try {
     // exceljs 型別宣告的 Buffer 與 Node Buffer 不同，以 ArrayBuffer 傳入
@@ -175,9 +181,19 @@ export async function workbookToBytes(wb) {
 
 /** @typedef {'salary_limit' | 'labor_emp' | 'labor_school' | 'labor_occupational' | 'pension_school' | 'health_emp' | 'health_school'} BracketKey */
 
-/** @type {Readonly<Record<string, BracketKey>>} */
+/**
+ * 級距表表頭對照：新名稱（FEE_LABELS，例「勞保費-自付」）與舊名稱（例「勞保費個人」）都可匯入。
+ * @type {Readonly<Record<string, BracketKey>>}
+ */
 const BRACKET_HEADERS = Object.freeze({
   [normalizeHeader('月投保金額')]: 'salary_limit',
+  [normalizeHeader(FEE_LABELS.labor_emp)]: 'labor_emp',
+  [normalizeHeader(FEE_LABELS.labor_school)]: 'labor_school',
+  [normalizeHeader(FEE_LABELS.labor_occupational)]: 'labor_occupational',
+  [normalizeHeader(FEE_LABELS.pension_school)]: 'pension_school',
+  [normalizeHeader(FEE_LABELS.health_emp)]: 'health_emp',
+  [normalizeHeader(FEE_LABELS.health_school)]: 'health_school',
+  // 舊版表頭
   [normalizeHeader('勞保費個人')]: 'labor_emp',
   [normalizeHeader('勞保費學校(不含職災)')]: 'labor_school',
   [normalizeHeader('勞保費學校-職災')]: 'labor_occupational',
@@ -244,12 +260,12 @@ export async function parseBracketWorkbook(buffer) {
 /** @type {ReadonlyArray<{ header: string, key: BracketKey }>} */
 const BRACKET_EXPORT_COLUMNS = Object.freeze([
   { header: '月投保金額', key: 'salary_limit' },
-  { header: '勞保費個人', key: 'labor_emp' },
-  { header: '勞保費學校(不含職災)', key: 'labor_school' },
-  { header: '勞保費學校-職災', key: 'labor_occupational' },
-  { header: '勞退金-學校', key: 'pension_school' },
-  { header: '健保費-個人', key: 'health_emp' },
-  { header: '健保費-學校', key: 'health_school' },
+  { header: FEE_LABELS.labor_emp, key: 'labor_emp' },
+  { header: FEE_LABELS.labor_school, key: 'labor_school' },
+  { header: FEE_LABELS.labor_occupational, key: 'labor_occupational' },
+  { header: FEE_LABELS.pension_school, key: 'pension_school' },
+  { header: FEE_LABELS.health_emp, key: 'health_emp' },
+  { header: FEE_LABELS.health_school, key: 'health_school' },
 ]);
 
 /**
@@ -280,11 +296,14 @@ export async function buildBracketWorkbook(brackets) {
 
 /** @typedef {'month_code' | 'employee_no' | 'name' | 'id_number' | 'birthday' | 'insurance_type' | 'source_name' | 'amount' | 'pension_rate'} DetailKey */
 
-/** 9 欄表頭（順序即匯出順序）；第 9 欄「勞退自提」匯入時為選填（相容舊版 8 欄檔） */
-export const DETAIL_HEADERS = Object.freeze(['月份資料', '職員編號', '姓名', '身分證號', '生日', '投保別', '薪資來源', '薪資', '勞退自提']);
+/**
+ * 9 欄表頭（順序即匯出順序）；第 9 欄「勞退自提率」匯入時為選填（相容舊版 8 欄檔），
+ * 舊表頭「勞退自提」也可匯入。
+ */
+export const DETAIL_HEADERS = Object.freeze(['月份資料', '職員編號', '姓名', '身分證號', '生日', '投保別', '薪資來源', '薪資', '勞退自提率']);
 
 /** 舊版 8 欄檔（無勞退自提欄）匯入時的提示 */
-export const NO_PENSION_COLUMN_WARNING = '檔案沒有勞退自提欄，已全部以 0% 計';
+export const NO_PENSION_COLUMN_WARNING = '檔案沒有勞退自提率欄，已全部以 0% 計';
 
 /** @type {Readonly<Record<string, DetailKey>>} */
 const DETAIL_HEADER_MAP = Object.freeze({
@@ -296,6 +315,8 @@ const DETAIL_HEADER_MAP = Object.freeze({
   [normalizeHeader('投保別')]: 'insurance_type',
   [normalizeHeader('薪資來源')]: 'source_name',
   [normalizeHeader('薪資')]: 'amount',
+  [normalizeHeader('勞退自提率')]: 'pension_rate',
+  // 舊版表頭
   [normalizeHeader('勞退自提')]: 'pension_rate',
 });
 
@@ -308,7 +329,7 @@ const DETAIL_OPTIONAL_KEYS = Object.freeze(['pension_rate']);
  *  - 空白 → null（未填）
  *  - number：若儲存格為百分比格式（Excel 輸入 6% 會存成 0.06），乘以 100
  *  - 字串：允許前後空白與 `%` 後綴（例 "6%"）
- *  - 結果必須為 PENSION_RATE_MIN~PENSION_RATE_MAX 的整數，否則回 NaN
+ *  - 結果必須為 0~6 之一（PENSION_RATES），否則回 NaN
  * @param {ExcelJS.Cell} cell
  * @returns {number | null}
  */
@@ -325,14 +346,6 @@ export function cellPensionRate(cell) {
   if (!/^\d+(\.0+)?$/.test(text)) return Number.NaN;
   const n = Number(text);
   return isValidPensionRate(n) ? n : Number.NaN;
-}
-
-/**
- * @param {number} n
- * @returns {boolean}
- */
-function isValidPensionRate(n) {
-  return Number.isInteger(n) && n >= PENSION_RATE_MIN && n <= PENSION_RATE_MAX;
 }
 
 const insuranceTypeSchema = z.union([z.literal('勞健'), z.literal('公健')]);
@@ -414,7 +427,7 @@ export async function parsePayrollWorkbook(buffer, year, month) {
     const pensionRate = pensionCol === undefined ? null : cellPensionRate(row.getCell(pensionCol));
     if (pensionRate !== null && Number.isNaN(pensionRate)) {
       const raw = cellText(row.getCell(/** @type {number} */ (pensionCol)).value);
-      errors.push(`第 ${r} 列勞退自提必須為 ${PENSION_RATE_MIN}~${PENSION_RATE_MAX} 的整數（目前為「${raw}」）`);
+      errors.push(`第 ${r} 列勞退自提率只能填 ${PENSION_RATES_TEXT}（目前為「${raw}」）`);
       continue;
     }
     const amount = cellInt(v('amount'));
@@ -534,7 +547,7 @@ export async function parsePayrollWorkbook(buffer, year, month) {
  */
 
 /**
- * 產生 9 欄個人所得明細 xlsx（基準來源一列 + 每個 item 一列；勞退自提每列都寫該人員的自提率）。
+ * 產生 9 欄個人所得明細 xlsx（基準來源一列 + 每個 item 一列；勞退自提率每列都寫該人員的自提率）。
  * @param {ReadonlyArray<ExportPerson>} persons
  * @returns {Promise<Uint8Array>}
  */
@@ -550,7 +563,7 @@ export async function buildPayrollWorkbook(persons) {
     { header: DETAIL_HEADERS[5], key: 'insurance_type', width: 8 },
     { header: DETAIL_HEADERS[6], key: 'source_name', width: 18 },
     { header: DETAIL_HEADERS[7], key: 'amount', width: 12, style: { numFmt: '#,##0' } },
-    { header: DETAIL_HEADERS[8], key: 'pension_rate', width: 10 },
+    { header: DETAIL_HEADERS[8], key: 'pension_rate', width: 12 },
   ];
   // 文字欄位設為文字格式，避免 Excel 吃掉前導 0
   for (const key of ['month_code', 'employee_no', 'id_number', 'birthday']) ws.getColumn(key).numFmt = '@';

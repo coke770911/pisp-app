@@ -6,14 +6,15 @@ import {
   normalizePensionRate,
   baseSourceName,
   DEFAULT_BASE_SOURCE_NAME,
-  PENSION_RATE_MIN,
-  PENSION_RATE_MAX,
+  PENSION_RATES,
+  SPLIT_FEE_KEYS,
+  FEE_LABELS,
 } from '@shared/splitCalc.js';
 import SplitStepTable from './SplitStepTable.vue';
-import { updatePayroll, createPayroll } from '../api/index.js';
+import { updatePayroll, createPayroll, updatePayrollAdjustments } from '../api/index.js';
 import { ApiError, errorMessage } from '../api/http.js';
 import { normalizeIdNumber } from '../utils/compare.js';
-import { formatNumber, toInt } from '../utils/format.js';
+import { formatNumber, formatDiff, toInt } from '../utils/format.js';
 import { toast } from '../stores/dialog.js';
 
 /** @typedef {import('../api/schemas.js').Payroll} Payroll */
@@ -21,6 +22,16 @@ import { toast } from '../stores/dialog.js';
 /** @typedef {import('../api/index.js').PayrollUpdateBody} PayrollUpdateBody */
 /** @typedef {import('../api/index.js').PayrollCreateBody} PayrollCreateBody */
 /** @typedef {import('@shared/splitCalc.js').Bracket} Bracket */
+/** @typedef {import('@shared/splitCalc.js').FeeAdjustment} FeeAdjustment */
+/** 可調整的保費項目 */
+/** @typedef {(typeof SPLIT_FEE_KEYS)[number]} AdjKey */
+
+/**
+ * 金額調整的編輯草稿（輸入原貌字串；空白 = 不調整）
+ * @typedef {Object} AdjDraft
+ * @property {Record<AdjKey, string>} amounts
+ * @property {string} reason
+ */
 
 /**
  * 編輯中的薪資來源（金額以字串保存輸入原貌）
@@ -41,15 +52,9 @@ import { toast } from '../stores/dialog.js';
  * @property {DraftItem[]} sources 依序排列的全部薪資來源；第一列 = 基準（Step 0），其餘依序疊加
  */
 
-/** 勞退自提率選項：常用 0、1、3、6 排前面，其餘 0~6 整數依序列在後 */
-const COMMON_PENSION_RATES = Object.freeze([0, 1, 3, 6]);
+/** 勞退自提率選項：只有 0~6 */
 /** @type {ReadonlyArray<number>} */
-const PENSION_RATE_OPTIONS = Object.freeze([
-  ...COMMON_PENSION_RATES,
-  ...Array.from({ length: PENSION_RATE_MAX - PENSION_RATE_MIN + 1 }, (_, i) => PENSION_RATE_MIN + i).filter(
-    (r) => !COMMON_PENSION_RATES.includes(r),
-  ),
-]);
+const PENSION_RATE_OPTIONS = PENSION_RATES;
 
 const props = defineProps({
   /** 編輯對象；null = 新增人員 */
@@ -142,7 +147,7 @@ const itemsBody = ref(null);
 const firstInput = ref(null);
 
 /** 輸入控制項是否停用 */
-const locked = computed(() => props.readonly || saving.value);
+const locked = computed(() => props.readonly || saving.value || savingAdj.value);
 
 /**
  * 正規化草稿為 PUT 送出格式（不含身分證號：身分證號為識別鍵，不可修改）。
@@ -187,7 +192,6 @@ const originalKey = computed(() => draftKey(draftFromPayroll(props.payroll)));
 /** 是否有未儲存變更（新增模式：有任何輸入即視為變更） */
 const isDirty = computed(() => draftKey(draft.value) !== originalKey.value);
 
-watch(isDirty, (v) => emit('dirty', v), { immediate: true });
 
 /** 欄位驗證錯誤 */
 const validationErrors = computed(() => {
@@ -232,8 +236,234 @@ function invalidAmount(v, isBase = false) {
   return n === null || (isBase && n < 0);
 }
 
-/** 即時拆帳結果（每次異動即以共用演算法重算） */
-const split = computed(() => computeSplit(normalize(draft.value), props.sortedBrackets));
+/* ---------- 金額調整（到職未滿一個月等） ---------- */
+
+/** 依天數試算的項目：勞保三項、勞退校付、勞退自提（健保依法按月計收，不試算） */
+/** @type {ReadonlyArray<AdjKey>} */
+const PRORATE_KEYS = Object.freeze(['labor_emp', 'labor_school', 'labor_occupational', 'pension_school', 'pension_emp']);
+
+/** 調整原因長度上限 */
+const ADJ_REASON_MAX = 200;
+
+/**
+ * @param {Payroll | null} p
+ * @returns {AdjDraft}
+ */
+function adjDraftFromPayroll(p) {
+  /** @type {Record<AdjKey, string>} */
+  const amounts = {
+    labor_emp: '',
+    labor_school: '',
+    labor_occupational: '',
+    pension_school: '',
+    health_emp: '',
+    health_school: '',
+    pension_emp: '',
+  };
+  let reason = '';
+  for (const a of p?.adjustments ?? []) {
+    const key = SPLIT_FEE_KEYS.find((k) => k === a.fee_key);
+    if (key === undefined) continue;
+    amounts[key] = String(a.amount);
+    if (reason === '' && a.reason !== '') reason = a.reason;
+  }
+  return { amounts, reason };
+}
+
+/**
+ * @param {AdjDraft} d
+ * @returns {string}
+ */
+function adjDraftKey(d) {
+  return JSON.stringify({ a: SPLIT_FEE_KEYS.map((k) => d.amounts[k].trim()), r: d.reason.trim() });
+}
+
+/** @type {import('vue').Ref<AdjDraft>} */
+const adjDraft = ref(adjDraftFromPayroll(props.payroll));
+/** 計費天數（1~30，輸入原貌） */
+const adjDays = ref('');
+const savingAdj = ref(false);
+
+/** 金額調整控制項是否停用 */
+const adjLocked = computed(() => props.readonly || savingAdj.value || saving.value);
+
+/** 調整輸入是否與已存檔不同 */
+const adjDirty = computed(
+  () => !isNew.value && adjDraftKey(adjDraft.value) !== adjDraftKey(adjDraftFromPayroll(props.payroll)),
+);
+
+/**
+ * @param {string} v
+ * @returns {boolean}
+ */
+function invalidAdjAmount(v) {
+  if (v.trim() === '') return false;
+  const n = toInt(v);
+  return n === null || n < 0;
+}
+
+/**
+ * 解析調整輸入（空白列略過）；有格式錯誤時回 null。
+ * @param {AdjDraft} d
+ * @returns {FeeAdjustment[] | null}
+ */
+function parseAdjustments(d) {
+  /** @type {FeeAdjustment[]} */
+  const items = [];
+  for (const k of SPLIT_FEE_KEYS) {
+    const raw = d.amounts[k].trim();
+    if (raw === '') continue;
+    const n = toInt(raw);
+    if (n === null || n < 0) return null;
+    items.push({ fee_key: k, amount: n });
+  }
+  return items;
+}
+
+/** 調整區驗證錯誤 */
+const adjErrors = computed(() => {
+  const d = adjDraft.value;
+  /** @type {string[]} */
+  const errs = [];
+  for (const k of SPLIT_FEE_KEYS) {
+    if (invalidAdjAmount(d.amounts[k])) errs.push(`「${FEE_LABELS[k]}」調整後金額必須為 0 以上的整數`);
+  }
+  const hasAny = SPLIT_FEE_KEYS.some((k) => d.amounts[k].trim() !== '');
+  const reason = d.reason.trim();
+  if (hasAny && reason === '') errs.push('請輸入調整原因');
+  else if (reason.length > ADJ_REASON_MAX) errs.push(`調整原因不可超過 ${ADJ_REASON_MAX} 字`);
+  return errs;
+});
+
+/** 已存檔的調整（供試算預覽） */
+/** @type {import('vue').ComputedRef<FeeAdjustment[]>} */
+const savedAdjustments = computed(() =>
+  (props.payroll?.adjustments ?? []).map((a) => ({ fee_key: a.fee_key, amount: a.amount })),
+);
+
+/** 預覽用調整：輸入有變更且格式正確時即時預覽輸入值，否則用已存檔的調整 */
+/** @type {import('vue').ComputedRef<FeeAdjustment[]>} */
+const previewAdjustments = computed(() => {
+  if (isNew.value) return [];
+  if (!adjDirty.value) return savedAdjustments.value;
+  return parseAdjustments(adjDraft.value) ?? savedAdjustments.value;
+});
+
+/** 人員資料或金額調整有未儲存變更（通知父層：關閉／換月前提醒） */
+const anyDirty = computed(() => isDirty.value || adjDirty.value);
+
+watch(anyDirty, (v) => emit('dirty', v), { immediate: true });
+
+/** 未調整的系統計算結果（金額調整區「系統計算」欄） */
+const baseSplit = computed(() => computeSplit(normalize(draft.value), props.sortedBrackets));
+
+/** 即時拆帳結果（每次異動即以共用演算法重算；含金額調整） */
+const split = computed(() =>
+  previewAdjustments.value.length === 0
+    ? baseSplit.value
+    : computeSplit({ ...normalize(draft.value), adjustments: previewAdjustments.value }, props.sortedBrackets),
+);
+
+/**
+ * @typedef {Object} AdjRow
+ * @property {AdjKey} key
+ * @property {string} label
+ * @property {number} system 系統計算（未調整）
+ * @property {number | null} diff 調整後 − 系統計算；未調整或格式錯誤 = null
+ */
+
+/** @type {import('vue').ComputedRef<AdjRow[]>} */
+const adjRows = computed(() =>
+  SPLIT_FEE_KEYS.map((k) => {
+    const system = baseSplit.value.total[k];
+    const raw = adjDraft.value.amounts[k].trim();
+    const n = raw === '' ? null : toInt(raw);
+    return { key: k, label: FEE_LABELS[k], system, diff: n === null || n < 0 ? null : n - system };
+  }),
+);
+
+/** 依計費天數試算（勞保三項、勞退校付、勞退自提；系統計算為 0 的項目略過） */
+function prorateByDays() {
+  const days = toInt(adjDays.value);
+  if (days === null || days < 1 || days > 30) {
+    toast('計費天數須為 1~30 的整數', 'warning');
+    return;
+  }
+  const total = baseSplit.value.total;
+  for (const k of PRORATE_KEYS) {
+    if (total[k] === 0) continue;
+    adjDraft.value.amounts[k] = String(Math.round((total[k] * days) / 30));
+  }
+  if (adjDraft.value.reason.trim() === '') adjDraft.value.reason = `計費 ${days} 天`;
+}
+
+/**
+ * 送出調整（整組取代）；items 為空 = 清除。
+ * @param {FeeAdjustment[]} items
+ * @param {string} reason
+ * @returns {Promise<void>}
+ */
+async function submitAdjustments(items, reason) {
+  const current = props.payroll;
+  if (!current) return;
+  savingAdj.value = true;
+  try {
+    const saved = await updatePayrollAdjustments(current.id, { reason, items });
+    // 先同步調整草稿再通知父層，避免父層判斷為未儲存
+    adjDraft.value = adjDraftFromPayroll(saved);
+    emit('saved', saved, false);
+    toast(
+      items.length > 0
+        ? `已儲存 ${saved.employee_no} ${saved.name} 的金額調整`
+        : `已清除 ${saved.employee_no} ${saved.name} 的金額調整`,
+      'success',
+    );
+  } catch (err) {
+    toast(errorMessage(err), 'error');
+  } finally {
+    savingAdj.value = false;
+  }
+}
+
+/**
+ * 儲存前的共同檢查。
+ * @returns {boolean}
+ */
+function canSubmitAdjustments() {
+  if (props.readonly || !props.payroll) return false;
+  if (isDirty.value) {
+    toast('人員資料有未儲存的變更，請先儲存人員資料再儲存金額調整', 'warning');
+    return false;
+  }
+  return true;
+}
+
+/** @returns {Promise<void>} */
+async function onSaveAdjustments() {
+  if (savingAdj.value) return;
+  if (!canSubmitAdjustments()) return;
+  if (adjErrors.value.length > 0) {
+    toast(adjErrors.value[0], 'warning');
+    return;
+  }
+  const items = parseAdjustments(adjDraft.value);
+  if (items === null) return;
+  await submitAdjustments(items, items.length > 0 ? adjDraft.value.reason.trim() : '');
+}
+
+/** @returns {Promise<void>} */
+async function onClearAdjustments() {
+  if (savingAdj.value) return;
+  // 尚未存檔的輸入：只清空畫面
+  if (savedAdjustments.value.length === 0) {
+    adjDraft.value = adjDraftFromPayroll(props.payroll);
+    adjDays.value = '';
+    return;
+  }
+  if (!canSubmitAdjustments()) return;
+  adjDays.value = '';
+  await submitAdjustments([], '');
+}
 
 /** 最後一步（總薪資與最終級距） */
 const lastStep = computed(() => {
@@ -340,7 +570,7 @@ onMounted(() => {
   if (isNew.value) firstInput.value?.focus();
 });
 
-defineExpose({ isDirty });
+defineExpose({ isDirty: anyDirty });
 </script>
 
 <template>
@@ -406,7 +636,7 @@ defineExpose({ isDirty });
         </div>
       </div>
       <label class="field">
-        <span class="field-label">勞退自提</span>
+        <span class="field-label">勞退自提率</span>
         <select v-model.number="draft.pension_rate" class="input input-select" :disabled="locked">
           <option v-for="r in PENSION_RATE_OPTIONS" :key="r" :value="r">{{ r }}%</option>
         </select>
@@ -438,7 +668,7 @@ defineExpose({ isDirty });
           投保別 <strong>{{ previous.insurance_type }}</strong>
         </span>
         <span>
-          勞退自提
+          勞退自提率
           <strong :class="{ 'rate-zero': normalizePensionRate(previous.pension_rate) === 0 }">
             {{ normalizePensionRate(previous.pension_rate) }}%
           </strong>
@@ -528,12 +758,88 @@ defineExpose({ isDirty });
       <div v-for="e in validationErrors" :key="e">{{ e }}</div>
     </div>
 
+    <!-- 金額調整：獨立於人員資料儲存；Enter 不觸發人員表單送出 -->
+    <div v-if="!isNew" class="adjust-section" @keydown.enter.prevent>
+      <div class="section-head">
+        <h4>金額調整（到職未滿一個月等，對照後微調）</h4>
+        <span v-if="adjDirty" class="tag tag-dirty">調整未儲存</span>
+        <span v-else-if="(payroll?.adjustments.length ?? 0) > 0" class="tag tag-adjusted">已調整</span>
+      </div>
+      <table class="table table-compact adjust-table">
+        <thead>
+          <tr>
+            <th>項目</th>
+            <th class="num" style="width: 130px">系統計算</th>
+            <th class="num" style="width: 150px">調整後（空白＝不調整）</th>
+            <th class="num" style="width: 110px">差額</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="r in adjRows" :key="r.key">
+            <td>{{ r.label }}</td>
+            <td class="num">{{ formatNumber(r.system) }}</td>
+            <td>
+              <input
+                v-model="adjDraft.amounts[r.key]"
+                class="input input-sm num"
+                :class="{ invalid: invalidAdjAmount(adjDraft.amounts[r.key]) }"
+                inputmode="numeric"
+                :aria-label="`${r.label} 調整後金額`"
+                :disabled="adjLocked"
+              />
+            </td>
+            <td class="num" :class="{ changed: r.diff !== null && r.diff !== 0 }">
+              {{ r.diff === null ? '' : formatDiff(r.diff) }}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="adjust-bar">
+        <label class="field">
+          <span class="field-label">計費天數（1~30）</span>
+          <input v-model="adjDays" class="input input-sm num" style="width: 90px" inputmode="numeric" :disabled="adjLocked" />
+        </label>
+        <button type="button" class="btn btn-sm" :disabled="adjLocked" @click="prorateByDays">依天數試算</button>
+        <span class="field-hint">勞保三項、勞退校付、勞退金-自提 = 系統計算 × 天數 ÷ 30（四捨五入）；健保依法按月計收，不按日試算</span>
+      </div>
+      <div class="adjust-bar">
+        <label class="field" style="flex: 1 1 320px">
+          <span class="field-label">調整原因（有調整時必填）</span>
+          <input
+            v-model="adjDraft.reason"
+            class="input"
+            :class="{ invalid: adjErrors.includes('請輸入調整原因') }"
+            :maxlength="ADJ_REASON_MAX"
+            placeholder="例：115/10/16 到職"
+            :disabled="adjLocked"
+          />
+        </label>
+        <button
+          type="button"
+          class="btn"
+          :disabled="adjLocked || (savedAdjustments.length === 0 && !adjDirty)"
+          @click="onClearAdjustments"
+        >
+          清除調整
+        </button>
+        <button type="button" class="btn btn-primary" :disabled="adjLocked || !adjDirty" @click="onSaveAdjustments">
+          {{ savingAdj ? '儲存中…' : '儲存調整' }}
+        </button>
+      </div>
+      <div v-if="isDirty && adjDirty && !readonly" class="alert alert-warning">
+        人員資料有未儲存的變更，請先儲存人員資料再儲存金額調整。
+      </div>
+      <div v-else-if="adjDirty && adjErrors.length > 0 && !readonly" class="alert alert-warning">
+        <div v-for="e in adjErrors" :key="e">{{ e }}</div>
+      </div>
+    </div>
+
     <div class="section-head">
       <h4>階梯拆帳明細</h4>
       <span v-if="split.bracketMissing" class="tag tag-warn">該年度無級距資料，無法計算</span>
       <span v-else-if="split.healthOnly" class="tag tag-public">公健：只計健保（勞保、勞退為 0）</span>
     </div>
-    <SplitStepTable :result="split" :pension-rate="normalizePensionRate(draft.pension_rate)" />
+    <SplitStepTable :result="split" />
 
     <div class="editor-actions">
       <button type="button" class="btn" :disabled="locked || !isDirty" @click="resetDraft">還原變更</button>

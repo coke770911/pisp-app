@@ -10,12 +10,12 @@ import { sequelize } from '../config/database.js';
  * @property {number} id
  * @property {number} roc_year            民國年
  * @property {number} salary_limit        月投保金額
- * @property {number} labor_emp           勞保費個人
- * @property {number} labor_school        勞保費學校(不含職災)
- * @property {number} labor_occupational  勞保費學校-職災
- * @property {number} pension_school      勞退金-學校
- * @property {number} health_emp          健保費-個人
- * @property {number} health_school       健保費-學校
+ * @property {number} labor_emp           勞保費-自付
+ * @property {number} labor_school        勞保費(不含職災)-校付
+ * @property {number} labor_occupational  勞保費(職災)-校付
+ * @property {number} pension_school      勞退金-校付
+ * @property {number} health_emp          健保費-自付
+ * @property {number} health_school       健保費-校付
  */
 
 /** @typedef {Omit<BracketAttributes, 'id'> & { id?: number }} BracketCreationAttributes */

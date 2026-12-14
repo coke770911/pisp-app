@@ -1,6 +1,6 @@
 // @ts-check
 /**
- * 拆帳報表 xlsx（三個工作表）。
+ * 拆帳報表 xlsx（四個工作表：逐筆拆帳明細、薪資來源彙總、人員彙總、統計）。
  * 計算一律呼叫 shared/splitCalc.js，不得在此複製拆帳邏輯。
  */
 import ExcelJS from 'exceljs';
@@ -10,10 +10,15 @@ import {
   SPLIT_FEE_KEYS,
   baseSourceName,
   computeSplit,
+  isAdjustableFeeKey,
   sortBrackets,
   zeroFees,
 } from '../../../shared/splitCalc.js';
+import { buildMonthStats } from '../../../shared/splitStats.js';
 import { styleHeader, workbookToBytes } from './excel.js';
+
+/** @typedef {import('../../../shared/splitStats.js').StatsInput} StatsInput */
+/** @typedef {import('../../../shared/splitStats.js').MonthStats} MonthStats */
 
 /** @typedef {import('../../../shared/splitCalc.js').Bracket} Bracket */
 /** @typedef {import('../../../shared/splitCalc.js').Fees} Fees */
@@ -37,6 +42,18 @@ function typeLabel(t) {
 /** 6 項保費 + 勞退自提 + 個人合計 + 學校合計 */
 /** @type {ReadonlyArray<keyof Fees>} */
 const FEE_COLUMNS = [...SPLIT_FEE_KEYS, 'emp_total', 'school_total'];
+
+/**
+ * 人員彙總「調整說明」：例「勞保費-自付 1145→573；原因：115/10/16 到職」，無調整為空字串。
+ * @param {PayrollDto['adjustments']} adjustments
+ * @returns {string}
+ */
+function adjustmentNote(adjustments) {
+  if (adjustments.length === 0) return '';
+  const parts = adjustments.map((a) => `${isAdjustableFeeKey(a.fee_key) ? FEE_LABELS[a.fee_key] : a.fee_key} ${a.original}→${a.amount}`);
+  const reason = adjustments[0].reason;
+  return reason === '' ? parts.join('；') : `${parts.join('；')}；原因：${reason}`;
+}
 
 /**
  * @param {ExcelJS.Worksheet} ws
@@ -67,7 +84,7 @@ function feeCells(f) {
 }
 
 /**
- * 保費欄位定義；withRate 時在「勞退自提」之後插入「自提率」欄。
+ * 保費欄位定義；withRate 時在「勞退自提」之後插入「勞退自提率」欄。
  * @param {boolean} withRate
  * @returns {Partial<ExcelJS.Column>[]}
  */
@@ -76,7 +93,7 @@ function feeColumnDefs(withRate) {
   const defs = [];
   for (const k of FEE_COLUMNS) {
     defs.push({ header: FEE_LABELS[k], key: k, width: 14 });
-    if (withRate && k === 'pension_emp') defs.push({ header: '自提率', key: RATE_KEY, width: 8 });
+    if (withRate && k === 'pension_emp') defs.push({ header: '勞退自提率', key: RATE_KEY, width: 11 });
   }
   return defs;
 }
@@ -98,6 +115,83 @@ function boldRow(row) {
  * @property {number} amount
  * @property {Fees} fees
  */
+
+/**
+ * 在工作表寫入一個小表格（標題列 + 表頭 + 資料列 + 粗體總計列），回傳下一個可用列號。
+ * @param {ExcelJS.Worksheet} ws
+ * @param {number} startRow
+ * @param {string} title
+ * @param {ReadonlyArray<string>} headers
+ * @param {ReadonlyArray<ReadonlyArray<string | number>>} rows
+ * @param {ReadonlyArray<string | number>} total
+ * @returns {number}
+ */
+function writeStatsTable(ws, startRow, title, headers, rows, total) {
+  let r = startRow;
+  const titleRow = ws.getRow(r++);
+  titleRow.getCell(1).value = title;
+  titleRow.font = { bold: true, size: 12 };
+
+  const headRow = ws.getRow(r++);
+  headers.forEach((h, i) => {
+    const cell = headRow.getCell(i + 1);
+    cell.value = h;
+    cell.font = { bold: true };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9E1F2' } };
+    cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+  });
+
+  /**
+   * @param {ExcelJS.Row} row
+   * @param {ReadonlyArray<string | number>} values
+   */
+  const fill = (row, values) => {
+    values.forEach((v, i) => {
+      const cell = row.getCell(i + 1);
+      cell.value = v;
+      if (typeof v === 'number') cell.numFmt = MONEY_FMT;
+    });
+  };
+  for (const values of rows) fill(ws.getRow(r++), values);
+  const totalRow = ws.getRow(r++);
+  fill(totalRow, total);
+  totalRow.font = { bold: true };
+  for (let c = 1; c <= headers.length; c++) {
+    totalRow.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F2F2' } };
+  }
+  return r + 1; // 表格之間空一列
+}
+
+/**
+ * 工作表「統計」：
+ *  1. 勞健：依薪資來源統計勞保　2. 勞健：依薪資來源統計健保　3. 公健：依薪資來源統計健保（皆含總計列）。
+ * @param {ExcelJS.Worksheet} ws
+ * @param {MonthStats} stats
+ */
+function writeStatsSheet(ws, stats) {
+  ws.columns = [{ width: 20 }, { width: 10 }, { width: 14 }, { width: 16 }, { width: 20 }, { width: 18 }, { width: 14 }];
+  const lab = stats.labor;
+  const lt = lab.total;
+  let r = writeStatsTable(
+    ws,
+    1,
+    `勞健：依薪資來源統計勞保（共 ${lab.people} 人）`,
+    ['薪資來源', '人次', '薪資合計', FEE_LABELS.labor_emp, FEE_LABELS.labor_school, FEE_LABELS.labor_occupational, '校付勞保合計'],
+    lab.rows.map((s) => [s.source_name, s.count, s.amount, s.labor_emp, s.labor_school, s.labor_occupational, s.labor_school_total]),
+    [lt.source_name, lt.count, lt.amount, lt.labor_emp, lt.labor_school, lt.labor_occupational, lt.labor_school_total],
+  );
+  for (const g of [stats.labor, stats.public]) {
+    const t = g.total;
+    r = writeStatsTable(
+      ws,
+      r,
+      `${g.insurance_type}：依薪資來源統計健保（共 ${g.people} 人）`,
+      ['薪資來源', '人次', '薪資合計', FEE_LABELS.health_emp, FEE_LABELS.health_school, '健保合計'],
+      g.rows.map((s) => [s.source_name, s.count, s.amount, s.health_emp, s.health_school, s.health_total]),
+      [t.source_name, t.count, t.amount, t.health_emp, t.health_school, t.health_total],
+    );
+  }
+}
 
 /**
  * 產生拆帳報表。
@@ -142,12 +236,18 @@ export async function buildSplitReport(payrolls, brackets) {
     { header: '總薪資', key: 'total_salary', width: 12 },
     { header: '最終級距', key: 'salary_limit', width: 12 },
     ...feeColumnDefs(true),
+    { header: '調整說明', key: 'adjustment_note', width: 40 },
   ];
   applyMoneyFormat(ws3, ['base_salary', 'total_salary', 'salary_limit', ...FEE_COLUMNS]);
   ws3.getColumn(RATE_KEY).numFmt = RATE_FMT;
   const grandPerson = zeroFees();
   let grandBase = 0;
   let grandSalary = 0;
+
+  // ── 工作表 4：統計（依薪資來源的勞保／健保、依投保別的健保） ──
+  const ws4 = wb.addWorksheet('統計');
+  /** @type {StatsInput[]} */
+  const statsInputs = [];
 
   for (const p of payrolls) {
     const baseName = baseSourceName(p.base_source_name);
@@ -158,9 +258,11 @@ export async function buildSplitReport(payrolls, brackets) {
         base_salary: p.base_salary,
         pension_rate: p.pension_rate,
         items: p.items,
+        adjustments: p.adjustments,
       },
       sorted,
     );
+    statsInputs.push({ insurance_type: p.insurance_type, split: result });
     const last = result.steps[result.steps.length - 1];
     const totalSalary = last ? last.cumulative : p.base_salary;
 
@@ -214,6 +316,7 @@ export async function buildSplitReport(payrolls, brackets) {
       salary_limit: last ? last.salary_limit : 0,
       ...feeCells(result.total),
       [RATE_KEY]: p.pension_rate,
+      adjustment_note: adjustmentNote(p.adjustments),
     });
     addFees(grandPerson, result.total);
     grandBase += p.base_salary;
@@ -242,6 +345,7 @@ export async function buildSplitReport(payrolls, brackets) {
   boldRow(ws2.addRow({ source_name: '總計', count: grandCount, amount: grandAmount, ...feeCells(grandSource) }));
 
   for (const ws of [ws1, ws2, ws3]) styleHeader(ws);
+  writeStatsSheet(ws4, buildMonthStats(statsInputs));
 
   return workbookToBytes(wb);
 }
