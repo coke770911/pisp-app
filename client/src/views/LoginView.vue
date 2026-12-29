@@ -151,9 +151,8 @@ async function onSubmit() {
       errorText.value = err.message;
       refocus = 'captcha';
     } else if (err instanceof ApiError && err.status === 401) {
-      // 帳密錯誤或無權限：清空密碼與驗證碼
+      // 帳密錯誤或無權限：保留密碼，焦點移到密碼欄並全選，讓使用者直接重打覆蓋
       errorText.value = err.message;
-      password.value = '';
       refocus = 'password';
     } else if (err instanceof ApiError && (err.status === 429 || err.status === 503)) {
       errorText.value = err.message;
@@ -171,8 +170,12 @@ async function onSubmit() {
   }
   // 每次送出後都換新驗證碼圖（同時清空驗證碼欄）
   await loadCaptcha();
-  if (refocus === 'password') await focusField(passwordInput);
-  else await focusField(captchaInput);
+  if (refocus === 'password') {
+    await focusField(passwordInput);
+    passwordInput.value?.select();
+  } else {
+    await focusField(captchaInput);
+  }
 }
 
 onMounted(() => {

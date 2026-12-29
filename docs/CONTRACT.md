@@ -109,7 +109,7 @@ body `{ account, password, captchaId, captchaCode }`（zod 驗證；格式錯誤
 - Enter 只由 `<form @submit.prevent>` 送出；不綁 `@keyup.enter`；送出函式 `if (loading) return`；「換一張」「顯示密碼」按鈕 `type="button"`。
 - 驗證碼欄：`inputmode="numeric"`、`maxlength="4"`、`autocomplete="off"`、只允許數字。
 - 每次送出後（成功或失敗）都換新驗證碼圖。
-- 400 CAPTCHA_INVALID：保留帳號密碼、清空驗證碼、焦點移到驗證碼。401：清空密碼與驗證碼、焦點移到密碼。429/503：顯示後端 message。網路錯誤：「服務暫時無法使用」。
+- 400 CAPTCHA_INVALID：保留帳號密碼、清空驗證碼、焦點移到驗證碼。401：保留帳號密碼、清空驗證碼、焦點移到密碼並全選（可直接重打覆蓋）。任何失敗都不清除密碼。429/503：顯示後端 message。網路錯誤：「服務暫時無法使用」。
 - 登入、取驗證碼請求標記略過全域 401 處理。
 - 錯誤回應一律 `{ message: string }`，不得外洩例外內容（伺服器端 console.error 記錄即可）。
 

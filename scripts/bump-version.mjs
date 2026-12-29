@@ -1,6 +1,6 @@
 // @ts-check
 /**
- * 版本號遞增：x.y.z，z 每次 +1；z 超過 30 歸零、y +1；y 超過 20 歸零、x +1。
+ * 版本號遞增：x.y.z，z 每次 +1；z 滿 20 歸零、y +1；y 超過 20 歸零、x +1。
  * 同步更新根目錄、server、client 的 package.json 與 package-lock.json。
  * 用法：npm run version:bump
  */
@@ -20,7 +20,7 @@ export function nextVersion(v) {
   let x = Number(m[1]);
   let y = Number(m[2]);
   let z = Number(m[3]) + 1;
-  if (z > 30) { z = 0; y += 1; }
+  if (z >= 20) { z = 0; y += 1; }
   if (y > 20) { y = 0; x += 1; }
   return `${x}.${y}.${z}`;
 }
